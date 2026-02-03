@@ -1,121 +1,100 @@
-<#
-.SYNOPSIS
-    Ralph Wiggum - Long-running AI agent loop
-.DESCRIPTION
-    Runs an AI tool (amp or claude) in a loop until a completion signal is received.
-.EXAMPLE
-    .\ralph.ps1 -Tool claude -MaxIterations 10
-.EXAMPLE
-    .\ralph.ps1 claude 25
-#>
-[CmdletBinding()]
-param (
-    [Parameter(Position = 0)]
-    [ValidateSet("amp", "claude")]
-    [string]$Tool = "amp",
+#!/usr/bin/env pwsh
+# Ralph Wiggum - Long-running AI agent loop
+# Usage: .\ralph.ps1 [--tool amp|claude] [max_iterations]
 
-    [Parameter(Position = 1)]
-    [int]$MaxIterations = 10
-)
+$Tool = "amp"
+$MaxIterations = 10
 
-# Stop on general script errors, but we will relax this for external tools later
-$ErrorActionPreference = "Stop"
+# Parse arguments
+$i = 0
+while ($i -lt $args.Count) {
+    $arg = $args[$i]
+    if ($arg -eq "--tool" -and $i + 1 -lt $args.Count) {
+        $Tool = $args[$i + 1]
+        $i++
+    } elseif ($arg -match "^--tool=(.+)") {
+        $Tool = $matches[1]
+    } elseif ($arg -match "^\d+$") {
+        $MaxIterations = [int]$arg
+    }
+    $i++
+}
 
-$ScriptDir = $PSScriptRoot
-$PrdFile = Join-Path $ScriptDir "prd.json"
-$ProgressFile = Join-Path $ScriptDir "progress.txt"
-$ArchiveDir = Join-Path $ScriptDir "archive"
-$LastBranchFile = Join-Path $ScriptDir ".last-branch"
+$SCRIPT_DIR = Split-Path -Parent $MyInvocation.MyCommand.Path
+$PRD_FILE = Join-Path $SCRIPT_DIR "prd.json"
+$PROGRESS_FILE = Join-Path $SCRIPT_DIR "progress.txt"
+$ARCHIVE_DIR = Join-Path $SCRIPT_DIR "archive"
+$LAST_BRANCH_FILE = Join-Path $SCRIPT_DIR ".last-branch"
 
-# --- Archiving Logic ---
-if ((Test-Path $PrdFile) -and (Test-Path $LastBranchFile)) {
-    try {
-        $JsonContent = Get-Content $PrdFile -Raw | ConvertFrom-Json
-        $CurrentBranch = $JsonContent.branchName
-    } catch { $CurrentBranch = $null }
+# Validate tool choice
+if ($Tool -ne "amp" -and $Tool -ne "claude") {
+    Write-Error "Invalid tool '$Tool'. Must be 'amp' or 'claude'."
+    exit 1
+}
 
-    $LastBranch = Get-Content $LastBranchFile -ErrorAction SilentlyContinue
+# Archive previous run if branch changed
+if ((Test-Path $PRD_FILE -PathType Leaf) -and (Test-Path $LAST_BRANCH_FILE -PathType Leaf)) {
+    $CURRENT_BRANCH = (jq -r '.branchName // empty' $PRD_FILE 2>$null) -as [string]
+    $LAST_BRANCH = Get-Content $LAST_BRANCH_FILE -Raw -ErrorAction SilentlyContinue
 
-    if (-not [string]::IsNullOrWhiteSpace($CurrentBranch) -and
-        -not [string]::IsNullOrWhiteSpace($LastBranch) -and
-        ($CurrentBranch -ne $LastBranch)) {
+    if ($CURRENT_BRANCH -and $LAST_BRANCH -and $CURRENT_BRANCH -ne $LAST_BRANCH) {
+        $DATE = Get-Date -Format "yyyy-MM-dd"
+        $FOLDER_NAME = $LAST_BRANCH -replace '^ralph/', ''
+        $ARCHIVE_FOLDER = Join-Path $ARCHIVE_DIR "${DATE}-${FOLDER_NAME}"
 
-        $DateStr = Get-Date -Format "yyyy-MM-dd"
-        $FolderName = $LastBranch -replace '^ralph/', ''
-        $ArchiveFolder = Join-Path $ArchiveDir "$DateStr-$FolderName"
+        Write-Host "Archiving previous run: $LAST_BRANCH"
+        New-Item -ItemType Directory -Force -Path $ARCHIVE_FOLDER | Out-Null
+        if (Test-Path $PRD_FILE -PathType Leaf) {
+            Copy-Item $PRD_FILE $ARCHIVE_FOLDER/
+        }
+        if (Test-Path $PROGRESS_FILE -PathType Leaf) {
+            Copy-Item $PROGRESS_FILE $ARCHIVE_FOLDER/
+        }
+        Write-Host "   Archived to: $ARCHIVE_FOLDER"
 
-        Write-Host "Archiving previous run: $LastBranch"
-        if (-not (Test-Path $ArchiveFolder)) { New-Item -ItemType Directory -Path $ArchiveFolder | Out-Null }
-        if (Test-Path $PrdFile) { Copy-Item $PrdFile -Destination $ArchiveFolder }
-        if (Test-Path $ProgressFile) { Copy-Item $ProgressFile -Destination $ArchiveFolder }
-
-        # Reset progress file
-        "# Ralph Progress Log" | Set-Content $ProgressFile
-        "Started: $(Get-Date)" | Add-Content $ProgressFile
-        "---" | Add-Content $ProgressFile
+        # Reset progress file for new run
+        "# Ralph Progress Log" | Out-File -FilePath $PROGRESS_FILE -Encoding utf8
+        "Started: $(Get-Date)" | Out-File -FilePath $PROGRESS_FILE -Append -Encoding utf8
+        "---" | Out-File -FilePath $PROGRESS_FILE -Append -Encoding utf8
     }
 }
 
-# --- Track Branch ---
-if (Test-Path $PrdFile) {
-    try {
-        $JsonContent = Get-Content $PrdFile -Raw | ConvertFrom-Json
-        if (-not [string]::IsNullOrWhiteSpace($JsonContent.branchName)) {
-            $JsonContent.branchName | Set-Content $LastBranchFile
-        }
-    } catch {}
+# Track current branch
+if (Test-Path $PRD_FILE -PathType Leaf) {
+    $CURRENT_BRANCH = (jq -r '.branchName // empty' $PRD_FILE 2>$null) -as [string]
+    if ($CURRENT_BRANCH) {
+        Set-Content -Path $LAST_BRANCH_FILE -Value $CURRENT_BRANCH -Encoding utf8
+    }
 }
 
-# --- Init Progress ---
-if (-not (Test-Path $ProgressFile)) {
-    "# Ralph Progress Log" | Set-Content $ProgressFile
-    "Started: $(Get-Date)" | Add-Content $ProgressFile
-    "---" | Add-Content $ProgressFile
+# Initialize progress file if it doesn't exist
+if (-not (Test-Path $PROGRESS_FILE -PathType Leaf)) {
+    "# Ralph Progress Log" | Out-File -FilePath $PROGRESS_FILE -Encoding utf8
+    "Started: $(Get-Date)" | Out-File -FilePath $PROGRESS_FILE -Append -Encoding utf8
+    "---" | Out-File -FilePath $PROGRESS_FILE -Append -Encoding utf8
 }
 
-Write-Host "Starting Ralph - Tool: $Tool - Max iterations: $MaxIterations" -ForegroundColor Cyan
+Write-Host "Starting Ralph - Tool: $Tool - Max iterations: $MaxIterations"
 
-# --- Main Loop ---
 for ($i = 1; $i -le $MaxIterations; $i++) {
-    Write-Host "`n===============================================================" -ForegroundColor Green
-    Write-Host "  Ralph Iteration $i of $MaxIterations ($Tool)" -ForegroundColor Green
-    Write-Host "===============================================================" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "==============================================================="
+    Write-Host "  Ralph Iteration $i of $MaxIterations ($Tool)"
+    Write-Host "==============================================================="
 
-    # Clear previous output variable
-    $CurrentRunOutput = $null
-
-    # Temporarily allow stderr output without crashing script (CLI tools often write logs to stderr)
-    $OldErrorAction = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-
-    try {
-        if ($Tool -eq "amp") {
-            $InputFile = Join-Path $ScriptDir "prompt.md"
-            # Tee-Object -Variable captures output to $CurrentRunOutput AND passes it to the console
-            Get-Content $InputFile -Raw |
-                amp --dangerously-allow-all 2>&1 |
-                Tee-Object -Variable CurrentRunOutput
-        }
-        else {
-            $InputFile = Join-Path $ScriptDir "CLAUDE.md"
-            Get-Content $InputFile -Raw |
-                claude --dangerously-skip-permissions --print 2>&1 |
-                Tee-Object -Variable CurrentRunOutput
-        }
-    }
-    catch {
-        Write-Warning "Execution error: $_"
-    }
-    finally {
-        # Restore original error preference
-        $ErrorActionPreference = $OldErrorAction
+    # Run the selected tool with the ralph prompt
+    if ($Tool -eq "amp") {
+        $OUTPUT = (Get-Content (Join-Path $SCRIPT_DIR "prompt.md") | amp --dangerously-allow-all 2>&1 | Tee-Object -Variable result) 2>&1
+    } else {
+        # Claude Code: use --dangerously-skip-permissions for autonomous operation, --print for output
+        $INPUT = Get-Content (Join-Path $SCRIPT_DIR "CLAUDE.md") -Raw
+        $OUTPUT = (claude --dangerously-skip-permissions --print $INPUT 2>&1 | Tee-Object -Variable result) 2>&1
     }
 
-    # Process Output
-    $FullOutput = $CurrentRunOutput -join "`n"
-
-    if ($FullOutput -match "<promise>COMPLETE</promise>") {
-        Write-Host "`nRalph completed all tasks!" -ForegroundColor Cyan
+    # Check for completion signal
+    if ($OUTPUT -match "<promise>COMPLETE</promise>") {
+        Write-Host ""
+        Write-Host "Ralph completed all tasks!"
         Write-Host "Completed at iteration $i of $MaxIterations"
         exit 0
     }
@@ -124,5 +103,7 @@ for ($i = 1; $i -le $MaxIterations; $i++) {
     Start-Sleep -Seconds 2
 }
 
-Write-Host "`nRalph reached max iterations ($MaxIterations)." -ForegroundColor Yellow
+Write-Host ""
+Write-Host "Ralph reached max iterations ($MaxIterations) without completing all tasks."
+Write-Host "Check $PROGRESS_FILE for status."
 exit 1
